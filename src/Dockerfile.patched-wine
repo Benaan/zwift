@@ -54,6 +54,11 @@ FROM ${BASE_IMAGE}
 
 ARG WINE_BLE=0
 
+# A full build replaces the base image's Wine, which can be a different release. Remove it first: a full
+# build is WoW64 only and has no i386-unix modules, and stale ones from the base image make 32-bit
+# programs fail with "version mismatch".
+RUN if [ "${WINE_BLE}" = "1" ]; then rm -rf /opt/wine-devel; fi
+
 COPY --from=wine-build /wine-install/ /
 
 # A full Wine build changes the builtin dll list, so the prefix gets updated on first launch. That update
@@ -72,7 +77,12 @@ RUN if [ "${WINE_BLE}" = "1" ]; then \
 # AppData/Local/Zwift is synced to the volume, so link the two to keep settings and paired devices.
 RUN gosu user env DISPLAY= WINEDEBUG=-all wineboot -u > /dev/null 2>&1; \
     gosu user wineserver -w || true; \
-    echo "Wine prefix updated: $(cat "${WINEPREFIX}/.update-timestamp")" \
+    prefix_timestamp="$(tr -dc 0-9 < "${WINEPREFIX}/.update-timestamp")"; \
+    wine_timestamp="$(stat -c %Y /opt/wine-devel/share/wine/wine.inf)"; \
+    if [ "${prefix_timestamp}" != "${wine_timestamp}" ]; then \
+        echo "Wine prefix update failed (prefix ${prefix_timestamp}, wine ${wine_timestamp})" >&2; exit 1; \
+    fi \
+ && echo "Wine prefix updated to ${prefix_timestamp}" \
  && docs_dir="${WINEPREFIX}/drive_c/users/user/Documents" \
  && if [ ! -e "${docs_dir}/Zwift" ]; then \
         gosu user ln -s ../AppData/Local/Zwift "${docs_dir}/Zwift"; \
