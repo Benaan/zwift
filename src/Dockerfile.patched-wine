@@ -3,13 +3,26 @@
 # Build it with src/build-patched-image.sh, or directly:
 #   docker build -f src/Dockerfile.patched-wine -t localhost/zwift-patched:latest src
 #   docker build -f src/Dockerfile.patched-wine --build-arg WINE_BLE=1 -t localhost/zwift-patched:latest src
+#
+# With WINE_BLE=1 the whole of Wine is replaced, so its version can be pinned with WINE_VERSION (e.g. 11.21).
+# The Wine build stage then no longer depends on the base image, and comes from the build cache when only
+# the base image changed (a new Zwift release): a rebuild takes minutes instead of an hour.
 ARG BASE_IMAGE=docker.io/netbrain/zwift:latest
 ARG DEBIAN_VERSION=trixie
 
 FROM ${BASE_IMAGE} AS base
 
-# The patched modules have to match the Wine build of the base image.
-RUN wine --version > /tmp/wine-version
+ARG WINE_BLE=0
+ARG WINE_VERSION=
+
+# Without WINE_VERSION the patched modules have to match the Wine build of the base image.
+# A pinned version is only allowed for a full build (WINE_BLE=1), which replaces the base image's Wine.
+RUN if [ -n "${WINE_VERSION}" ]; then \
+        if [ "${WINE_BLE}" != "1" ]; then echo "WINE_VERSION needs WINE_BLE=1" >&2; exit 1; fi; \
+        echo "wine-${WINE_VERSION}"; \
+    else \
+        wine --version; \
+    fi > /tmp/wine-version
 
 FROM debian:${DEBIAN_VERSION} AS wine-build
 
@@ -29,9 +42,11 @@ RUN sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/debian.s
         libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
  && rm -rf /var/lib/apt/lists/*
 
-COPY --from=base /tmp/wine-version /tmp/wine-version
 COPY wine-patches/ /usr/src/wine-patches/
 COPY build-patched-wine.sh /usr/local/bin/build-patched-wine.sh
+# Copied by content: with a pinned WINE_VERSION this file is the same for every base image, so the
+# build below stays cached.
+COPY --from=base /tmp/wine-version /tmp/wine-version
 RUN chmod 755 /usr/local/bin/build-patched-wine.sh \
  && WINE_BLE="${WINE_BLE}" build-patched-wine.sh
 
@@ -49,6 +64,19 @@ RUN if [ "${WINE_BLE}" = "1" ]; then \
     fi \
  && cat /opt/wine-devel/PATCHED \
  && wine --version
+
+# Update the Wine prefix to the installed Wine now. The container is recreated on every launch, so
+# otherwise the prefix update (with its progress window and a failing 32-bit rundll32 step) runs on
+# every start.
+# Zwift writes its settings to Documents/Zwift when AppData/Local/Zwift has none yet. Only
+# AppData/Local/Zwift is synced to the volume, so link the two to keep settings and paired devices.
+RUN gosu user env DISPLAY= WINEDEBUG=-all wineboot -u > /dev/null 2>&1; \
+    gosu user wineserver -w || true; \
+    echo "Wine prefix updated: $(cat "${WINEPREFIX}/.update-timestamp")" \
+ && docs_dir="${WINEPREFIX}/drive_c/users/user/Documents" \
+ && if [ ! -e "${docs_dir}/Zwift" ]; then \
+        gosu user ln -s ../AppData/Local/Zwift "${docs_dir}/Zwift"; \
+    fi
 
 LABEL org.opencontainers.image.title="netbrain/zwift (patched wine)"
 LABEL org.opencontainers.image.description="netbrain/zwift with a patched Wine: working video screenshots, optional native bluetooth"
