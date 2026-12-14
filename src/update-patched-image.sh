@@ -28,7 +28,7 @@ patched_base_id="$("${container_tool}" image inspect --format '{{ index .Config.
 old_patched_id="$("${container_tool}" image inspect --format '{{.Id}}' "${PATCHED_IMAGE}" 2> /dev/null || true)"
 
 echo "[*] Checking for a new ${BASE_IMAGE}"
-if ! "${container_tool}" pull --quiet "${BASE_IMAGE}" > /dev/null; then
+if ! "${container_tool}" pull "${BASE_IMAGE}"; then
     if [[ -n ${patched_base_id} ]]; then
         echo "[!] Could not pull ${BASE_IMAGE}, starting with the current ${PATCHED_IMAGE}"
         exit 0
