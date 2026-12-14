@@ -6,8 +6,9 @@ nav_order: 6
 
 # Patched Wine
 
-`src/Dockerfile.patched-wine` builds an image on top of `docker.io/netbrain/zwift:latest` with a patched Wine. It
-always matches the Wine version of that image: the build reads `wine --version` from it and patches the same release.
+`src/Dockerfile.patched-wine` builds an image on top of `docker.io/netbrain/zwift:latest` with a patched Wine. By
+default it matches the Wine version of that image: the build reads `wine --version` from it and patches the same
+release. A full build (`WINE_BLE=1`) can pin its own version instead, see [Automatic updates](#automatic-updates).
 
 - `src/wine-patches/video`: video screenshots (mid ride video recordings) no longer leak memory and crash Zwift.
   Quick to build, it only replaces 4 dlls.
@@ -31,7 +32,33 @@ DISABLE_BLUETOOTH=0    # only with WINE_BLE=1, passes the host bluetooth to the 
 ```
 
 `DONT_UPDATE=1` also stops automatic updates. When a new `netbrain/zwift` image is released, run the build script
-again; it pulls the new base image first.
+again; it pulls the new base image first. Or let it happen on every start, see below.
+
+The image also updates the Wine prefix at build time (the container is recreated on every launch, so otherwise Wine
+updates the prefix on every start) and links `Documents/Zwift` to `AppData/Local/Zwift`, so settings and paired
+devices are kept in the Zwift volume.
+
+## Automatic updates
+
+Zwift refuses to start when it is out of date, so the patched image has to be rebuilt for every Zwift release.
+`src/update-patched-image.sh` pulls `netbrain/zwift` and rebuilds the patched image only when it changed:
+
+```console
+foo@bar:~$ WINE_BLE=1 WINE_VERSION=11.21 src/update-patched-image.sh
+```
+
+- `WINE_VERSION` pins the Wine release of a full build. The Wine build stage then no longer depends on the base image
+  and comes from the build cache, so a rebuild for a new Zwift release takes minutes instead of an hour. Only the
+  first build, or a new `WINE_VERSION`, compiles Wine.
+- Without a network connection, or when the rebuild fails, the current image is kept so Zwift still starts.
+
+`bin/zwift-patched.sh` runs this check before the launcher. Install it in place of the `zwift` command:
+
+```console
+foo@bar:~$ git clone -b patched-wine-video-ble https://github.com/Benaan/zwift.git ~/zwift-src
+foo@bar:~$ mv ~/.local/bin/zwift ~/.local/bin/zwift-launcher
+foo@bar:~$ install -m 755 ~/zwift-src/bin/zwift-patched.sh ~/.local/bin/zwift
+```
 
 ## Video screenshots
 
