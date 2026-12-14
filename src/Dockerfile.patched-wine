@@ -88,5 +88,12 @@ RUN gosu user env DISPLAY= WINEDEBUG=-all wineboot -u > /dev/null 2>&1; \
         gosu user ln -s ../AppData/Local/Zwift "${docs_dir}/Zwift"; \
     fi
 
+# The GStreamer registry is built in the container, with the GPU attached, so on nvidia it also lists
+# the NVENC encoders. Wine picks the highest ranked H.264 encoder, and with NVENC every video clip
+# fails (IMFSinkWriter::WriteSample, E_FAIL) and Zwift restarts video capture every second, which
+# makes the game stutter. Keep the encoders on OpenH264, which the video patches are tested with.
+# NVDEC decoders (video routes) are not affected.
+ENV GST_PLUGIN_FEATURE_RANK="nvh264enc:NONE,nvautogpuh264enc:NONE,nvcudah264enc:NONE,nvd3d11h264enc:NONE"
+
 LABEL org.opencontainers.image.title="netbrain/zwift (patched wine)"
 LABEL org.opencontainers.image.description="netbrain/zwift with a patched Wine: working video screenshots, optional native bluetooth"
