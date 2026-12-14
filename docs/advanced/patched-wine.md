@@ -84,6 +84,17 @@ patch that is not part of upstream Wine, so treat it as experimental.
   `bluetoothctl`) before starting Zwift.
 - Some built in Realtek adapters have trouble with the Zwift Ride controllers; a USB bluetooth dongle helps.
 
+## Faster loading
+
+The container is recreated on every launch, so the GPU driver's shader cache and the GStreamer registry in
+`~/.cache` start empty every time and Zwift stutters until the first menu. Keep them in a volume:
+
+```bash
+CONTAINER_EXTRA_ARGS=(-v zwift-cache:/home/user/.cache -e __GL_SHADER_DISK_CACHE_SIZE=4294967296)
+```
+
+`__GL_SHADER_DISK_CACHE_SIZE` raises the nvidia shader cache limit; it is ignored on other GPUs.
+
 ## Troubleshooting
 
 - Check which patches an image has: `docker run --rm --entrypoint cat localhost/zwift-patched /opt/wine-devel/PATCHED`
