@@ -1,6 +1,6 @@
 ARG DEBIAN_VERSION=trixie
 
-FROM rust:1.99.1-slim-trixie AS build-runfromprocess
+FROM rust:1.100.1-slim-trixie AS build-runfromprocess
 
 ARG RUNFROMPROCESS_VERSION=a3d003c07d1bd11ff93c4cac96d2c3aa5deb8471
 
@@ -29,7 +29,7 @@ FROM debian:${DEBIAN_VERSION}-slim AS wine-base
 # - 20240105 : first version used in this Dockerfile
 ARG DEBIAN_VERSION
 ARG WINE_BRANCH="devel"
-ARG WINE_VERSION="=11.21~${DEBIAN_VERSION}-1"
+ARG WINE_VERSION="=11.23~${DEBIAN_VERSION}-1"
 ARG WINETRICKS_VERSION=f3890f670867b5ffbc3938726db45c0f7d16c8ba
 ARG WINETRICKS_CHECKSUM=672a1ff4442e8691a3ffc0e6860137e201a1d1227e9b3044245f1731e9e9837e
 
@@ -51,6 +51,7 @@ ARG WINETRICKS_CHECKSUM=672a1ff4442e8691a3ffc0e6860137e201a1d1227e9b3044245f1731
 # - wget for downloading winehq key
 # - winbind for ntml_auth required by zwift/wine
 # - xdg-utils for wayland
+# - xmlstarlet for editing the prefs.xml zwift configuration file
 RUN dpkg --add-architecture i386 \
  && DEBIAN_FRONTEND="noninteractive" apt-get update \
  && DEBIAN_FRONTEND="noninteractive" apt-get install --no-install-recommends -y \
@@ -71,6 +72,7 @@ RUN dpkg --add-architecture i386 \
         wget \
         winbind \
         xdg-utils \
+        xmlstarlet \
  && rm -rf /var/lib/apt/lists/*
 
 # Graphics driver is frozen in debian stable, install from backports to get a more recent version

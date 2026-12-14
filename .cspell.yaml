@@ -2,14 +2,19 @@
 version: '0.2'
 language: en
 words:
+- antusb
+- avahi
 - crun
 - devcontainer
 - direnv
+- endraw
 - hadolint
 - kickr
 - netbrain
+- openant
 - radeon
 - shellcheck
+- venv
 - wqhd
 - zwift
 - zwifters
