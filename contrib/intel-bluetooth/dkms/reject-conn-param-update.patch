@@ -1,0 +1,209 @@
+diff --git a/net/bluetooth/hci_sync.c b/net/bluetooth/hci_sync.c
+index 54ecb0a..15faa96 100644
+--- a/net/bluetooth/hci_sync.c
++++ b/net/bluetooth/hci_sync.c
+@@ -8,6 +8,9 @@
+ 
+ #include <linux/property.h>
+ 
++extern bool reject_conn_param_update;
++extern unsigned short conn_max_interval_cap;
++
+ #include <net/bluetooth/bluetooth.h>
+ #include <net/bluetooth/hci_core.h>
+ #include <net/bluetooth/mgmt.h>
+@@ -7290,6 +7293,15 @@ static int hci_le_create_conn_sync(struct hci_dev *hdev, void *data)
+ 		conn->le_supv_timeout = hdev->le_supv_timeout;
+ 	}
+ 
++	/* Connection parameters can't be updated later when updates are not
++	 * sent, and some controllers pick the highest allowed interval, so
++	 * limit it up front.
++	 */
++	if (reject_conn_param_update && conn_max_interval_cap &&
++	    conn->le_conn_max_interval > conn_max_interval_cap)
++		conn->le_conn_max_interval = max_t(u16, conn_max_interval_cap,
++						   conn->le_conn_min_interval);
++
+ 	hci_dev_unlock(hdev);
+ 
+ 	/* If controller is scanning, we stop it since some controllers are
+diff --git a/net/bluetooth/l2cap_core.c b/net/bluetooth/l2cap_core.c
+index 6eb919f..7e64ae5 100644
+--- a/net/bluetooth/l2cap_core.c
++++ b/net/bluetooth/l2cap_core.c
+@@ -40,6 +40,9 @@
+ #define LE_FLOWCTL_MAX_CREDITS 65535
+ 
+ bool disable_ertm;
++bool reject_conn_param_update = true;
++/* Highest connection interval (units of 1.25 ms) requested when connecting, 0 for no limit. */
++unsigned short conn_max_interval_cap = 0x0050;
+ bool enable_ecred = IS_ENABLED(CONFIG_BT_LE_L2CAP_ECRED);
+ 
+ static u32 l2cap_feat_mask = L2CAP_FEAT_FIXED_CHAN | L2CAP_FEAT_UCD;
+@@ -4889,6 +4892,75 @@ static inline int l2cap_information_rsp(struct l2cap_conn *conn,
+ 	return 0;
+ }
+ 
++struct conn_param_store {
++	struct hci_conn *conn;
++	u16 min, max, latency, to_multiplier;
++};
++
++/* Remember parameters a peripheral asked for, so the next connection to it
++ * uses them; the current one is not updated, see reject_conn_param_update.
++ */
++static int store_conn_param_sync(struct hci_dev *hdev, void *data)
++{
++	struct conn_param_store *d = data;
++	struct hci_conn_params *params;
++	u8 store_hint = 0x00;
++
++	hci_dev_lock(hdev);
++
++	if (!hci_conn_valid(hdev, d->conn)) {
++		hci_dev_unlock(hdev);
++		return -ECANCELED;
++	}
++
++	params = hci_conn_params_lookup(hdev, &d->conn->dst,
++					d->conn->dst_type);
++	if (params) {
++		params->conn_min_interval = d->min;
++		params->conn_max_interval = d->max;
++		params->conn_latency = d->latency;
++		params->supervision_timeout = d->to_multiplier;
++		store_hint = 0x01;
++	}
++
++	hci_dev_unlock(hdev);
++
++	mgmt_new_conn_param(hdev, &d->conn->dst, d->conn->dst_type, store_hint,
++			    d->min, d->max, d->latency, d->to_multiplier);
++	return 0;
++}
++
++static void store_conn_param_complete(struct hci_dev *hdev, void *data,
++				      int err)
++{
++	struct conn_param_store *d = data;
++
++	hci_conn_put(d->conn);
++	kfree(d);
++}
++
++static void store_conn_param(struct hci_conn *hcon, u16 min, u16 max,
++			     u16 latency, u16 to_multiplier)
++{
++	struct conn_param_store *d;
++
++	d = kzalloc_obj(*d);
++	if (!d)
++		return;
++
++	d->conn = hci_conn_get(hcon);
++	d->min = min;
++	d->max = max;
++	d->latency = latency;
++	d->to_multiplier = to_multiplier;
++
++	if (hci_cmd_sync_queue(hcon->hdev, store_conn_param_sync, d,
++			       store_conn_param_complete) < 0) {
++		hci_conn_put(hcon);
++		kfree(d);
++	}
++}
++
+ static inline int l2cap_conn_param_update_req(struct l2cap_conn *conn,
+ 					      struct l2cap_cmd_hdr *cmd,
+ 					      u16 cmd_len, u8 *data)
+@@ -4897,6 +4969,7 @@ static inline int l2cap_conn_param_update_req(struct l2cap_conn *conn,
+ 	struct l2cap_conn_param_update_req *req;
+ 	struct l2cap_conn_param_update_rsp rsp;
+ 	u16 min, max, latency, to_multiplier;
++	bool skip_update = false;
+ 	int err;
+ 
+ 	if (hcon->role != HCI_ROLE_MASTER)
+@@ -4917,6 +4990,32 @@ static inline int l2cap_conn_param_update_req(struct l2cap_conn *conn,
+ 	memset(&rsp, 0, sizeof(rsp));
+ 
+ 	err = hci_check_conn_params(min, max, latency, to_multiplier);
++	if (!err && reject_conn_param_update) {
++		/* Some controllers (e.g. Intel 3168) can hang on LE Connection
++		 * Update and get reset, so it is not sent. When the connection
++		 * interval is already in the requested range, accept without
++		 * updating, otherwise the peripheral keeps asking. Else reject,
++		 * which the spec allows; the peripheral keeps the current
++		 * parameters.
++		 */
++		if (hcon->le_conn_interval >= min && hcon->le_conn_interval <= max) {
++			bt_dev_dbg(hcon->hdev,
++				   "connection parameters of %pMR already match",
++				   &hcon->dst);
++			skip_update = true;
++		} else {
++			bt_dev_info(hcon->hdev,
++				    "rejected connection parameter update from %pMR (min 0x%4.4x max 0x%4.4x latency %u timeout %u, current interval 0x%4.4x latency %u timeout %u)",
++				    &hcon->dst, min, max, latency, to_multiplier,
++				    hcon->le_conn_interval, hcon->le_conn_latency,
++				    hcon->le_supv_timeout);
++			/* Some peripherals disconnect when their request keeps
++			 * being rejected; connect with what they want next time.
++			 */
++			store_conn_param(hcon, min, max, latency, to_multiplier);
++			err = -EPERM;
++		}
++	}
+ 	if (err)
+ 		rsp.result = cpu_to_le16(L2CAP_CONN_PARAM_REJECTED);
+ 	else
+@@ -4925,7 +5024,7 @@ static inline int l2cap_conn_param_update_req(struct l2cap_conn *conn,
+ 	l2cap_send_cmd(conn, cmd->ident, L2CAP_CONN_PARAM_UPDATE_RSP,
+ 		       sizeof(rsp), &rsp);
+ 
+-	if (!err)
++	if (!err && !skip_update)
+ 		hci_le_conn_update(hcon, min, max, latency, to_multiplier);
+ 
+ 	return 0;
+@@ -8201,6 +8300,12 @@ void l2cap_exit(void)
+ 	l2cap_cleanup_sockets();
+ }
+ 
++module_param(reject_conn_param_update, bool, 0644);
++MODULE_PARM_DESC(reject_conn_param_update, "Never send LE Connection Update: answer parameter requests from peripherals without updating");
++
++module_param(conn_max_interval_cap, ushort, 0644);
++MODULE_PARM_DESC(conn_max_interval_cap, "With reject_conn_param_update, highest connection interval (units of 1.25 ms) to connect with, 0 for no limit");
++
+ module_param(disable_ertm, bool, 0644);
+ MODULE_PARM_DESC(disable_ertm, "Disable enhanced retransmission mode");
+ 
+diff --git a/net/bluetooth/mgmt.c b/net/bluetooth/mgmt.c
+index 2e69678..a1e9bdc 100644
+--- a/net/bluetooth/mgmt.c
++++ b/net/bluetooth/mgmt.c
+@@ -24,6 +24,8 @@
+ #include <linux/module.h>
+ #include <linux/unaligned.h>
+ 
++extern bool reject_conn_param_update;
++
+ #include <net/bluetooth/bluetooth.h>
+ #include <net/bluetooth/hci_core.h>
+ #include <net/bluetooth/hci_sock.h>
+@@ -8321,6 +8323,12 @@ static int conn_update_sync(struct hci_dev *hdev, void *data)
+ 	if (!hci_conn_valid(hdev, conn) || conn->role != HCI_ROLE_MASTER)
+ 		goto cancel;
+ 
++	/* See reject_conn_param_update: keep them for the next connection. */
++	if (reject_conn_param_update) {
++		bt_dev_dbg(hdev, "not updating connection to %pMR", &conn->dst);
++		goto cancel;
++	}
++
+ 	params = hci_conn_params_lookup(hdev, &conn->dst, conn->dst_type);
+ 	if (!params)
+ 		goto cancel;

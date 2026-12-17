@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Zwift Linux <noreply@example.com>
+Date: Thu, 17 Dec 2026 21:30:54 +0100
+Subject: [PATCH] windows.devices.bluetooth: Wait for service discovery after a
+ device reconnects.
+
+A device that reconnects after its link dropped needs a few seconds for service discovery.
+With a fixed 15 second limit GetGattServicesAsync often failed just after the device came
+back, and applications such as Zwift don't retry.
+---
+ dlls/windows.devices.bluetooth/bluetoothdevice.c | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/windows.devices.bluetooth/bluetoothdevice.c b/dlls/windows.devices.bluetooth/bluetoothdevice.c
+index cc05da8..7fa13c6 100644
+--- a/dlls/windows.devices.bluetooth/bluetoothdevice.c
++++ b/dlls/windows.devices.bluetooth/bluetoothdevice.c
+@@ -517,7 +517,11 @@ static HRESULT ble_device_services( IBluetoothLEDevice *iface, const GUID *filte
+     HRESULT hr = S_OK;
+     struct winebth_le_state state;
+     DWORD bytes;
+-    ULONGLONG deadline = GetTickCount64() + 15000, next_connect = 0;
++    /* Give up after 30 seconds when the device does not connect. Once it connected, wait at least
++     * 15 seconds for service discovery, and up to 45 seconds in total: a device that just
++     * reconnected (e.g. after its link dropped) needs a while, and applications often don't retry
++     * after a failure. */
++    ULONGLONG start = GetTickCount64(), connected_at = 0, next_connect = 0;
+     BOOL reopened = FALSE;
+ 
+     TRACE( "(%p, %p)\n", iface, services );
+@@ -548,7 +552,14 @@ static HRESULT ble_device_services( IBluetoothLEDevice *iface, const GUID *filte
+             next_connect = GetTickCount64() + (SUCCEEDED(hr) ? 5000 : 1000);
+         }
+         if (state.connected && state.services_resolved) break;
+-        if (GetTickCount64() >= deadline) { hr = HRESULT_FROM_WIN32( ERROR_TIMEOUT ); goto done; }
++        if (!state.connected) connected_at = 0;
++        else if (!connected_at) connected_at = GetTickCount64();
++        if (GetTickCount64() - start >= (connected_at ? 45000 : 30000) &&
++            (!connected_at || GetTickCount64() - connected_at >= 15000))
++        {
++            hr = HRESULT_FROM_WIN32( ERROR_TIMEOUT );
++            goto done;
++        }
+         if (impl->closed) { hr = RO_E_CLOSED; goto done; }
+         Sleep(50);
+     }

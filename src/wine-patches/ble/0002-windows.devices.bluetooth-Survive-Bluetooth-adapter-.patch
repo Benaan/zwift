@@ -1,0 +1,382 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Zwift Linux <noreply@example.com>
+Date: Thu, 17 Dec 2026 19:27:02 +0100
+Subject: [PATCH] windows.devices.bluetooth: Survive Bluetooth adapter resets.
+
+Some adapters (e.g. Intel AC 3168) reset after a firmware command timeout and come back
+within seconds. Windows hides this, but BlueZ removes and re-adds the adapter and its
+devices. Keep advertisement watchers running while the radio is gone, report removed
+devices as disconnected and reopen them when they are back, and let GATT characteristics
+pick up the new device handle.
+---
+ .../windows.devices.bluetooth/advertisement.c | 134 ++++++++++++------
+ .../bluetoothdevice.c                         |  76 +++++++++-
+ .../gatt_characteristic.c                     |  42 +++++-
+ dlls/windows.devices.bluetooth/private.h      |   1 +
+ 4 files changed, 205 insertions(+), 48 deletions(-)
+
+diff --git a/dlls/windows.devices.bluetooth/advertisement.c b/dlls/windows.devices.bluetooth/advertisement.c
+index 8ae0f36..32bc84b 100644
+--- a/dlls/windows.devices.bluetooth/advertisement.c
++++ b/dlls/windows.devices.bluetooth/advertisement.c
+@@ -834,54 +834,106 @@ static void watcher_notify_stopped( struct adv_watcher *impl, BluetoothError err
+     IBluetoothLEAdvertisementWatcherStoppedEventArgs_Release( &args->IBluetoothLEAdvertisementWatcherStoppedEventArgs_iface );
+ }
+ 
+-static DWORD WINAPI watcher_thread( void *param )
++struct radio_scan
++{
++    HANDLE radio;
++    UINT64 sequence;
++    BOOL discovery;
++};
++
++/* Opens all present radios and starts LE discovery on them. Returns the number of radios. */
++static UINT32 watcher_open_radios( struct radio_scan **radios, BluetoothLEScanningMode mode )
+ {
+-    struct adv_watcher *impl = param;
+-    struct radio_scan { HANDLE radio; UINT64 sequence; BOOL discovery; } *radios = NULL, *tmp;
+     BLUETOOTH_FIND_RADIO_PARAMS params = {sizeof(params)};
+     struct winebth_advertisement adv;
++    struct radio_scan *tmp;
+     HBLUETOOTH_RADIO_FIND find;
+-    HANDLE radio, stop_event = impl->stop_event;
++    HANDLE radio;
++    UINT32 count = 0;
++    DWORD bytes;
++
++    if (!(find = BluetoothFindFirstRadio( &params, &radio ))) return 0;
++    do
++    {
++        adv.sequence = 0;
++        if ((tmp = realloc( *radios, (count + 1) * sizeof(**radios) )))
++        {
++            *radios = tmp;
++            /* BlueZ always performs active scanning, so Passive and Active are
++             * distinguished only from None here; the scan parameters that would
++             * make Passive request no scan responses are not exposed over D-Bus. */
++            if (DeviceIoControl( radio, IOCTL_WINEBTH_RADIO_GET_ADVERTISEMENT, &adv, sizeof(adv.sequence),
++                                 &adv, sizeof(adv), &bytes, NULL ) &&
++                (mode == BluetoothLEScanningMode_None ||
++                 DeviceIoControl( radio, IOCTL_WINEBTH_RADIO_START_LE_DISCOVERY, NULL, 0, NULL, 0, &bytes, NULL )))
++            {
++                (*radios)[count].radio = radio;
++                (*radios)[count].discovery = mode != BluetoothLEScanningMode_None;
++                (*radios)[count++].sequence = 0;
++                continue;
++            }
++        }
++        CloseHandle( radio );
++    } while (BluetoothFindNextRadio( find, &radio ));
++    BluetoothFindRadioClose( find );
++    return count;
++}
++
++static void watcher_close_radios( struct radio_scan *radios, UINT32 count )
++{
++    DWORD bytes;
++    UINT32 i;
++
++    for (i = 0; i < count; i++)
++    {
++        if (radios[i].discovery)
++            DeviceIoControl( radios[i].radio, IOCTL_WINEBTH_RADIO_STOP_DISCOVERY, NULL, 0, NULL, 0, &bytes, NULL );
++        CloseHandle( radios[i].radio );
++    }
++}
++
++/* How long to wait for a radio to come back. Adapters that get reset after a firmware command
++ * timeout are removed and added again within a few seconds; Windows does not see those resets,
++ * so programs don't expect the watcher to abort because of them. */
++#define WATCHER_RADIO_GRACE_MS 15000
++
++/* Waits for a radio to be present and opens it. Returns 0 on timeout or when stopped. */
++static UINT32 watcher_wait_radios( HANDLE stop_event, struct radio_scan **radios, BluetoothLEScanningMode mode )
++{
++    ULONGLONG start = GetTickCount64();
++    UINT32 count;
++
++    while (!(count = watcher_open_radios( radios, mode )))
++    {
++        if (GetTickCount64() - start >= WATCHER_RADIO_GRACE_MS) break;
++        if (WaitForSingleObject( stop_event, 500 ) != WAIT_TIMEOUT) break;
++    }
++    return count;
++}
++
++static DWORD WINAPI watcher_thread( void *param )
++{
++    struct adv_watcher *impl = param;
++    struct radio_scan *radios = NULL;
++    struct winebth_advertisement adv;
++    HANDLE stop_event = impl->stop_event;
+     BluetoothError error = BluetoothError_RadioNotAvailable;
+     BluetoothLEScanningMode mode;
+     DWORD bytes;
+-    UINT32 count = 0, i;
++    UINT32 count, i;
+     HRESULT hr = RoInitialize( RO_INIT_MULTITHREADED );
+ 
+     EnterCriticalSection( &impl->cs );
+     mode = impl->mode;
+     LeaveCriticalSection( &impl->cs );
+ 
+-    if ((find = BluetoothFindFirstRadio( &params, &radio )))
+-    {
+-        do
+-        {
+-            adv.sequence = 0;
+-            if ((tmp = realloc( radios, (count + 1) * sizeof(*radios) )))
+-            {
+-                radios = tmp;
+-                /* BlueZ always performs active scanning, so Passive and Active are
+-                 * distinguished only from None here; the scan parameters that would
+-                 * make Passive request no scan responses are not exposed over D-Bus. */
+-                if (DeviceIoControl( radio, IOCTL_WINEBTH_RADIO_GET_ADVERTISEMENT, &adv, sizeof(adv.sequence),
+-                                     &adv, sizeof(adv), &bytes, NULL ) &&
+-                    (mode == BluetoothLEScanningMode_None ||
+-                     DeviceIoControl( radio, IOCTL_WINEBTH_RADIO_START_LE_DISCOVERY, NULL, 0, NULL, 0, &bytes, NULL )))
+-                {
+-                    radios[count].radio = radio;
+-                    radios[count].discovery = mode != BluetoothLEScanningMode_None;
+-                    radios[count++].sequence = 0;
+-                    continue;
+-                }
+-            }
+-            CloseHandle( radio );
+-        } while (BluetoothFindNextRadio( find, &radio ));
+-        BluetoothFindRadioClose( find );
+-    }
++    count = watcher_wait_radios( stop_event, &radios, mode );
+     if (count) error = BluetoothError_Success;
+     while (count && WaitForSingleObject( stop_event, 100 ) == WAIT_TIMEOUT)
+     {
+-        for (i = 0; i < count; i++)
++        BOOL failed = FALSE;
++
++        for (i = 0; i < count && !failed; i++)
+         {
+             /* Bound each batch so a busy adapter cannot starve Stop or other radios. */
+             unsigned int batch;
+@@ -891,8 +943,7 @@ static DWORD WINAPI watcher_thread( void *param )
+                 if (!DeviceIoControl( radios[i].radio, IOCTL_WINEBTH_RADIO_GET_ADVERTISEMENT,
+                                       &adv, sizeof(adv.sequence), &adv, sizeof(adv), &bytes, NULL ))
+                 {
+-                    error = BluetoothError_RadioNotAvailable;
+-                    SetEvent( stop_event );
++                    failed = TRUE;
+                     break;
+                 }
+                 radios[i].sequence = adv.sequence;
+@@ -900,13 +951,16 @@ static DWORD WINAPI watcher_thread( void *param )
+                 if (adv.size <= sizeof(adv.data)) watcher_notify_received( impl, &adv );
+             }
+         }
++        if (!failed) continue;
++
++        /* A radio is gone, wait for it to come back before giving up. */
++        WARN( "Radio removed, waiting for it to come back.\n" );
++        watcher_close_radios( radios, count );
++        count = watcher_wait_radios( stop_event, &radios, mode );
++        if (count) TRACE( "Radio is back, scanning again.\n" );
++        else if (WaitForSingleObject( stop_event, 0 ) == WAIT_TIMEOUT) error = BluetoothError_RadioNotAvailable;
+     }
+-    for (i = 0; i < count; i++)
+-    {
+-        if (radios[i].discovery)
+-            DeviceIoControl( radios[i].radio, IOCTL_WINEBTH_RADIO_STOP_DISCOVERY, NULL, 0, NULL, 0, &bytes, NULL );
+-        CloseHandle( radios[i].radio );
+-    }
++    watcher_close_radios( radios, count );
+     free( radios );
+     EnterCriticalSection( &impl->cs );
+     if (impl->status == BluetoothLEAdvertisementWatcherStatus_Stopping) error = BluetoothError_Success;
+diff --git a/dlls/windows.devices.bluetooth/bluetoothdevice.c b/dlls/windows.devices.bluetooth/bluetoothdevice.c
+index ada003b..cc05da8 100644
+--- a/dlls/windows.devices.bluetooth/bluetoothdevice.c
++++ b/dlls/windows.devices.bluetooth/bluetoothdevice.c
+@@ -353,6 +353,60 @@ static HRESULT WINAPI ble_device_get_DeviceId( IBluetoothLEDevice *iface, HSTRIN
+     return WindowsDuplicateString( impl->id, value );
+ }
+ 
++static void bluetooth_connect_address_async( UINT64 addr );
++static HANDLE ble_device_open_current( struct ble_device *impl );
++
++/* The device was removed and may have been enumerated again, which happens when the adapter
++ * is reset (e.g. after a firmware command timeout): replace the dead handle. Windows keeps the
++ * BluetoothLEDevice and reconnects it on its own, so take the connection reference again and
++ * reconnect if this object held one. Returns TRUE when the handle was replaced. */
++static const IBluetoothLEDeviceVtbl ble_device_vtbl;
++
++static BOOL ble_device_reopen( struct ble_device *impl )
++{
++    HANDLE device, old;
++    BOOL held;
++
++    if (impl->closed) return FALSE;
++    if ((device = ble_device_open_current( impl )) == INVALID_HANDLE_VALUE) return FALSE;
++
++    EnterCriticalSection( &impl->cs );
++    old = impl->device;
++    impl->device = device;
++    held = impl->conn_held;
++    LeaveCriticalSection( &impl->cs );
++    CloseHandle( old );
++
++    TRACE( "Reopened device %#I64x, connection held %d.\n", impl->addr, held );
++    if (held)
++    {
++        bluetoothledevice_connection_hold( device );
++        bluetooth_connect_address_async( impl->addr );
++    }
++    return TRUE;
++}
++
++/* Returns a duplicate of the device's current handle, reopening the device first when it was
++ * removed and enumerated again. GATT objects use it to recover after an adapter reset. */
++HANDLE bluetoothledevice_current_handle( IBluetoothLEDevice *iface )
++{
++    struct ble_device *impl = impl_from_IBluetoothLEDevice( iface );
++    struct winebth_le_state state;
++    HANDLE device = NULL;
++    DWORD bytes;
++
++    if (iface->lpVtbl != &ble_device_vtbl) return NULL;
++    if (!DeviceIoControl( impl->device, IOCTL_WINEBTH_LE_GET_STATE, NULL, 0, &state, sizeof(state), &bytes, NULL ) &&
++        !ble_device_reopen( impl ))
++        return NULL;
++    EnterCriticalSection( &impl->cs );
++    if (!DuplicateHandle( GetCurrentProcess(), impl->device, GetCurrentProcess(), &device, 0, FALSE,
++                          DUPLICATE_SAME_ACCESS ))
++        device = NULL;
++    LeaveCriticalSection( &impl->cs );
++    return device;
++}
++
+ static HRESULT WINAPI ble_device_get_Name( IBluetoothLEDevice *iface, HSTRING *value )
+ {
+     struct ble_device *impl = impl_from_IBluetoothLEDevice(iface);
+@@ -562,7 +616,13 @@ static HRESULT WINAPI ble_device_get_ConnectionStatus( IBluetoothLEDevice *iface
+     if (!value) return E_POINTER;
+     if (impl->closed) return RO_E_CLOSED;
+     if (!DeviceIoControl(impl->device, IOCTL_WINEBTH_LE_GET_STATE, NULL, 0, &state, sizeof(state), &bytes, NULL))
+-        return HRESULT_FROM_WIN32(GetLastError());
++    {
++        /* The device was removed, e.g. because the adapter was reset. Like Windows, report it
++         * as disconnected: callers reconnect on that, while an error leaves them waiting. */
++        *value = BluetoothConnectionStatus_Disconnected;
++        TRACE( "iface %p -> device removed, disconnected\n", iface );
++        return S_OK;
++    }
+     *value = state.connected ? BluetoothConnectionStatus_Connected : BluetoothConnectionStatus_Disconnected;
+     TRACE( "iface %p -> %d\n", iface, *value );
+     return S_OK;
+@@ -600,20 +660,25 @@ static DWORD WINAPI device_event_worker( void *arg )
+ {
+     struct ble_device *impl = arg;
+     HRESULT init = RoInitialize(RO_INIT_MULTITHREADED);
++    ULONGLONG next_reopen = 0;
+     while (WaitForSingleObject(impl->stop, 200) == WAIT_TIMEOUT)
+     {
+         struct winebth_le_state state = {0};
+         struct device_handler *snapshot = NULL;
+         unsigned int count, i, changed = 0;
+         DWORD bytes;
+-        BOOL gone = FALSE;
+ 
+         if (!DeviceIoControl(impl->device, IOCTL_WINEBTH_LE_GET_STATE, NULL, 0, &state, sizeof(state), &bytes, NULL))
+         {
+-            /* The PDO was removed. Report a final disconnect and stop polling a dead
+-             * handle; a rediscovered device gets a new object and worker. */
+-            gone = TRUE;
++            /* The PDO was removed, e.g. because the adapter was reset. Report the
++             * disconnect, then keep looking for the device: like on Windows, this object
++             * reconnects when the device is back, and reports that too. */
+             if (impl->state.connected) changed |= 1;
++            if (GetTickCount64() >= next_reopen)
++            {
++                ble_device_reopen( impl );
++                next_reopen = GetTickCount64() + 1000;
++            }
+         }
+         else
+         {
+@@ -663,7 +728,6 @@ static DWORD WINAPI device_event_worker( void *arg )
+             }
+             free(snapshot);
+         }
+-        if (gone) break;
+     }
+     EnterCriticalSection(&impl->cs);
+     impl->running = FALSE;
+diff --git a/dlls/windows.devices.bluetooth/gatt_characteristic.c b/dlls/windows.devices.bluetooth/gatt_characteristic.c
+index b91c328..b1bc06d 100644
+--- a/dlls/windows.devices.bluetooth/gatt_characteristic.c
++++ b/dlls/windows.devices.bluetooth/gatt_characteristic.c
+@@ -494,14 +494,52 @@ static struct characteristic *impl_from_characteristic( IGattCharacteristic *ifa
+ {
+     return CONTAINING_RECORD( iface, struct characteristic, IGattCharacteristic_iface );
+ }
++/* The device was removed and possibly enumerated again (e.g. after an adapter reset): take the
++ * parent device's current handle, so this object works again once the device is back. */
++static BOOL characteristic_reopen( struct characteristic *impl )
++{
++    IGattDeviceService2 *service2;
++    IBluetoothLEDevice *device = NULL;
++    struct winebth_le_state state;
++    HANDLE fresh = NULL, old;
++    DWORD bytes;
++
++    if (!impl->service) return FALSE;
++    /* Only a removed device needs a new handle, don't repeat failed operations otherwise. */
++    if (DeviceIoControl( impl->device, IOCTL_WINEBTH_LE_GET_STATE, NULL, 0, &state, sizeof(state), &bytes, NULL ))
++        return FALSE;
++    if (SUCCEEDED(IGattDeviceService_QueryInterface( impl->service, &IID_IGattDeviceService2, (void **)&service2 )))
++    {
++        if (SUCCEEDED(IGattDeviceService2_get_Device( service2, &device )) && device)
++        {
++            fresh = bluetoothledevice_current_handle( device );
++            IBluetoothLEDevice_Release( device );
++        }
++        IGattDeviceService2_Release( service2 );
++    }
++    if (!fresh) return FALSE;
++    old = InterlockedExchangePointer( &impl->device, fresh );
++    CloseHandle( old );
++    return TRUE;
++}
+ static HRESULT characteristic_operation( struct characteristic *impl, struct winebth_gatt_params *params )
+ {
++    struct winebth_gatt_params saved;
+     DWORD bytes;
++    BOOL ok;
+     TRACE("characteristic %#x, operation %u, size %u\n", impl->props.AttributeHandle, params->operation, params->size);
+     params->service_handle = impl->props.ServiceHandle;
+     params->characteristic_handle = impl->props.AttributeHandle;
+-    if (!DeviceIoControl( impl->device, IOCTL_WINEBTH_LE_GATT_OPERATION, params, sizeof(*params),
+-                         params, sizeof(*params), &bytes, NULL ))
++    saved = *params;
++    ok = DeviceIoControl( impl->device, IOCTL_WINEBTH_LE_GATT_OPERATION, params, sizeof(*params),
++                          params, sizeof(*params), &bytes, NULL );
++    if (!ok && GetLastError() != ERROR_NOT_SUPPORTED && characteristic_reopen( impl ))
++    {
++        *params = saved;
++        ok = DeviceIoControl( impl->device, IOCTL_WINEBTH_LE_GATT_OPERATION, params, sizeof(*params),
++                              params, sizeof(*params), &bytes, NULL );
++    }
++    if (!ok)
+     {
+         HRESULT hr = HRESULT_FROM_WIN32( GetLastError() );
+         WARN( "characteristic %#x operation %u failed: %#x\n", impl->props.AttributeHandle, params->operation, hr );
+diff --git a/dlls/windows.devices.bluetooth/private.h b/dlls/windows.devices.bluetooth/private.h
+index a9b15f5..4c8d762 100644
+--- a/dlls/windows.devices.bluetooth/private.h
++++ b/dlls/windows.devices.bluetooth/private.h
+@@ -89,6 +89,7 @@ HRESULT bluetoothdeviceid_create( HSTRING id, IBluetoothDeviceId **out );
+  * link while a selected device holds a reference, and drops it when the last
+  * reference is released (unless MaintainConnection pins it). */
+ void bluetoothledevice_connection_hold( HANDLE device );
++HANDLE bluetoothledevice_current_handle( IBluetoothLEDevice *device );
+ void bluetoothledevice_connection_release( HANDLE device );
+ void bluetoothledevice_set_maintain( HANDLE device, BOOL value );
+ HRESULT gatt_session_create( HANDLE device, IBluetoothLEDevice *parent, UINT16 service_handle, IGattSession **out );

@@ -7,3 +7,4 @@ the main project.
 The tools here are community maintained and are not covered by the main project's support.
 
 - [ant-hrm-bridge](ant-hrm-bridge/): use an ANT+ heart rate strap with Zwift, through Direct Connect.
+- [intel-bluetooth](intel-bluetooth/): fixes for Bluetooth LE devices dropping out on older Intel combo cards.

@@ -80,8 +80,21 @@ The bluetooth patch is the Bluetooth LE stack by [purm](https://github.com/purm/
 patch that is not part of upstream Wine, so treat it as experimental.
 
 - Bluetooth is passed to the container through the host's D-Bus system bus, so `bluetoothd` has to run on the host.
-- Wine does not bond devices. If a device needs an encrypted connection, pair it once on the host (for example with
-  `bluetoothctl`) before starting Zwift.
+- Wine does not bond devices. If a device needs an encrypted connection, pair it once on the host before starting
+  Zwift. A device that asks for pairing itself (a Polar H10 after its firmware update does) is otherwise refused and
+  disconnects. Pair it with an agent that accepts:
+
+  ```bash
+  bluetoothctl
+  agent NoInputNoOutput
+  default-agent
+  pair XX:XX:XX:XX:XX:XX
+  ```
+
+- When the adapter resets (it disappears and comes back), Wine keeps scanning and reconnects the devices, so Zwift
+  picks them up again without a restart. After a device reconnects, Wine waits for its services instead of failing.
+- Older Intel cards can reset or drop devices because of a firmware bug, see
+  [contrib/intel-bluetooth](https://github.com/Benaan/zwift/tree/patched-wine-video-ble/contrib/intel-bluetooth).
 - Some built in Realtek adapters have trouble with the Zwift Ride controllers; a USB bluetooth dongle helps.
 
 ## Faster loading
